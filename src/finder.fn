@@ -1,0 +1,234 @@
+package ahocorasick
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// Tells which words count when several overlap.
+enum Mode {
+    // Takes the word that starts first, and of those that start together the
+    // one that comes first in the list, as in a regular expression with bars
+    // between the words.
+    First
+    // Takes the word that starts first, and of those that start together the
+    // longest one.
+    Longest
+    // Takes all words, also those that overlap. They come in the order of
+    // their ends, and of those that end together the longest comes first.
+    All
+}
+
+// A word that was found.
+@concurrent.Transferable()
+struct Match {
+    // Holds the place of the word in the list.
+    Word usize
+    // Holds the byte where it starts.
+    Start usize
+    // Holds the byte after its end.
+    End usize
+
+    // Returns another one with the same contents.
+    fn Copy(self) Match {
+        Match { Word = self.Word Start = self.Start End = self.End }
+    }
+}
+
+// Finds many words in one pass. The time does not depend on how many words
+// there are. Give each task a copy of it.
+@concurrent.Transferable()
+struct Finder {
+    // Holds a number for each byte that some word has, and zero for others.
+    classes vec.Words
+    // Holds the machine. Each state is the place of its block here. A block
+    // starts with three numbers: where to go on when there is no way, together
+    // with the count of ways and whether there is one for every class; the
+    // node of the longest word that ends there, or zero; and how many bytes
+    // led there. The ways follow.
+    blocks vec.Words
+    // Holds how many bytes led to each node.
+    depths vec.Words
+    // Holds the first word that ends at each node, counted from one.
+    ends vec.Words
+    // Holds the next node with a shorter word that ends at the same byte.
+    links vec.Words
+    // Holds the next word of the list that is the same, counted from one.
+    twins vec.Words
+    isAll bool
+
+    // Returns the same words again.
+    fn Copy(self) Finder {
+        Finder {
+            classes = self.classes.Copy()
+            blocks = self.blocks.Copy()
+            depths = self.depths.Copy()
+            ends = self.ends.Copy()
+            links = self.links.Copy()
+            twins = self.twins.Copy()
+            isAll = self.isAll
+        }
+    }
+
+    // Returns all that is found in some bytes.
+    fn Find(self, data octets.Octets) vec.Vec<Match> {
+        var out = vec.New<Match>()
+        self.Each(data, fn(one Match) bool capture(&out) {
+            out.Push(one.Copy())
+            true
+        })
+        out
+    }
+
+    // Returns all that is found in a text.
+    fn FindText(self, value String) vec.Vec<Match> {
+        self.Find(octets.FromText(value))
+    }
+
+    // Tells whether some word is there. It stops at the first one.
+    fn IsIn(self, value String) bool {
+        var isThere = false
+        self.Each(octets.FromText(value), fn(
+                one Match
+            ) bool capture(&isThere) {
+                isThere = true
+                false
+            })
+        isThere
+    }
+
+    // Gives what is found one by one, until the visitor returns false.
+    fn Each(self, data octets.Octets, visit fn(Match) bool) void {
+        if self.isAll {
+            self.eachOverlap(data, visit)
+            return
+        }
+        var start usize = 0
+        while true {
+            const found = self.after(data, start) else {
+                return
+            }
+            if !visit(found) return
+            start = found.End
+        }
+    }
+
+    // Puts other texts in place of the words found, the one at the same place
+    // of their list. A finder in the mode `All` changes nothing.
+    fn Replace(self, value String, others vec.Vec<String>) String {
+        if self.isAll return text.Copy(value)
+        const data = octets.FromText(value)
+        var out = octets.New()
+        var start usize = 0
+        self.Each(data, fn(one Match) bool capture(
+                &out,
+                &start,
+                data,
+                others
+            ) {
+                out.AddPart(data, start, one.Start)
+                start = one.End
+                const isThere = others.Visit(one.Word, fn(
+                        other String
+                    ) void capture(&out) {
+                        out.AddText(other)
+                    })
+                if !isThere {
+                    out.AddPart(data, one.Start, one.End)
+                }
+                true
+            })
+        out.AddPart(data, start, data.Len())
+        const changed = out.Text() else {
+            panic("a word that was cut within a character")
+        }
+        changed
+    }
+
+    fn eachOverlap(self, data octets.Octets, visit fn(Match) bool) void {
+        var state usize = 0
+        var at usize = 0
+        const size = data.Len()
+        while at < size {
+            state = self.next(state, data.At(at))
+            at += 1
+            var end = usize.From(self.blocks.At(state + 1))
+            while end != 0 {
+                if !self.tell(end, at, visit) return
+                end = usize.From(self.links.At(end))
+            }
+        }
+    }
+
+    // Tells about all words that end at a node.
+    fn tell(self, node usize, at usize, visit fn(Match) bool) bool {
+        var word = self.ends.At(node)
+        const start = at - usize.From(self.depths.At(node))
+        while word != 0 {
+            const place = usize.From(word - 1)
+            if !visit(Match { Word = place Start = start End = at }) {
+                return false
+            }
+            word = self.twins.At(place)
+        }
+        true
+    }
+
+    // Finds the next word that counts. A longer one that starts no later may
+    // still come while the machine is within it.
+    fn after(self, data octets.Octets, start usize) Option<Match> {
+        var state usize = 0
+        var best usize = 0
+        var bestStart usize = 0
+        var bestEnd usize = 0
+        var at = start
+        const size = data.Len()
+        while at < size {
+            state = self.next(state, data.At(at))
+            at += 1
+            if best != 0 && at - self.depthOf(state) > bestStart {
+                break
+            }
+            const end = usize.From(self.blocks.At(state + 1))
+            if end == 0 continue
+            const first = at - usize.From(self.depths.At(end))
+            if best == 0 || first <= bestStart {
+                best = end
+                bestStart = first
+                bestEnd = at
+            }
+        }
+        if best == 0 return .None
+        .Some(Match {
+            Word = usize.From(self.ends.At(best) - 1)
+            Start = bestStart
+            End = bestEnd
+        })
+    }
+
+    fn depthOf(self, state usize) usize {
+        usize.From(self.blocks.At(state + 2))
+    }
+
+    fn next(self, start usize, byte u64) usize {
+        const kind = self.classes.At(usize.From(byte))
+        if kind == 0 return 0
+        var state = start
+        while true {
+            const head = self.blocks.At(state)
+            if head % 2 == 1 {
+                const place = state + 3 + usize.From(kind)
+                return usize.From(self.blocks.At(place))
+            }
+            var at = state + 3
+            const last = at + usize.From(head / 2 % 512)
+            while at < last {
+                const way = self.blocks.At(at)
+                if way % 512 == kind return usize.From(way / 512)
+                at += 1
+            }
+            state = usize.From(head / 1024)
+        }
+        0
+    }
+}

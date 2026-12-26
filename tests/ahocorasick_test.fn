@@ -1,0 +1,128 @@
+package ahocorasick
+
+import octets
+import std.format
+import std.fs
+import std.text
+import vec
+
+fn cut(value String, start u64, end u64) String {
+    const out = text.Slice(value, start, end) else {
+        panic("a place out of the text")
+    }
+    out
+}
+
+fn split(line String, mark String) vec.Vec<String> {
+    var out = vec.New<String>()
+    var rest = text.Copy(line)
+    while true {
+        const gap = text.Find(rest, mark) else {
+            break
+        }
+        out.Push(cut(rest, 0, gap))
+        rest = cut(rest, gap + 1, text.ByteLen(rest))
+    }
+    out.Push($rest)
+    out
+}
+
+fn at(words vec.Vec<String>, place usize) String {
+    const out = words.At(place, text.Copy) else {
+        panic("the vectors are cut short")
+    }
+    out
+}
+
+fn modeOf(name String) Mode {
+    if name == "first" return .First
+    if name == "longest" return .Longest
+    .All
+}
+
+fn shown(found vec.Vec<Match>) String {
+    var out = ""
+    found.Each(fn(at usize, one Match) void capture(&out) {
+        if at > 0 {
+            out = out + ","
+        }
+        out = out + format.U64(u64.From(one.Word)) + ":" +
+            format.U64(u64.From(one.Start)) + ":" +
+            format.U64(u64.From(one.End))
+    })
+    out + ";"
+}
+
+test "words are found as in the reference" {
+    const all = fs.ReadTextSync("testdata/vectors.txt", 1000000) else {
+        panic("no vectors")
+    }
+    const lines = split(all, "\n")
+    var count = 0
+    lines.Each(fn(place usize, line String) void capture(&count) {
+        if line == "" return
+        const fields = split(line, " ")
+        const finder = New(
+            split(at(fields, 2), ","),
+            modeOf(at(fields, 0)),
+            at(fields, 1) == "loose"
+        )
+        const found = finder.FindText(at(fields, 3))
+        if shown(found) != at(fields, 4) {
+            panic(line + " and " + shown(found))
+        }
+        expect(finder.IsIn(at(fields, 3)) == !found.IsEmpty())
+        count += 1
+    })
+    expect(count == 900)
+}
+
+test "words are replaced" {
+    const names = split("cat,dog,catalog", ",")
+    const others = split("dog,cat,list", ",")
+    const long = New(names, .Longest, true)
+    expect(long.Replace("Cat, dog and catalogé", others) ==
+        "dog, cat and listé")
+    const first = New(names, .First, false)
+    expect(first.Replace("Cat catalog", others) == "Cat dogalog")
+    expect(first.Replace("dog cat", split("x", ",")) == "dog x")
+    expect(New(names, .All, false).Replace("cat", others) == "cat")
+    expect(first.Replace("", others) == "")
+}
+
+test "empty words and lists find nothing" {
+    const none = New(vec.New<String>(), .First, false)
+    expect(!none.IsIn("abc") && !none.IsIn(""))
+    const some = New(split(",b,", ","), .First, false)
+    expect(shown(some.FindText("abc")) == "1:1:2;")
+}
+
+test "bytes of all kinds are found" {
+    var words = vec.New<octets.Octets>()
+    var data = octets.New()
+    var byte u64 = 0
+    while byte < 256 {
+        var one = octets.New()
+        one.Push(byte)
+        one.Push(byte)
+        words.Push($one)
+        data.Push(byte)
+        byte += 1
+    }
+    const finder = NewBytes(words, .First, false)
+    expect(finder.Find(data).IsEmpty())
+    data.Push(255)
+    data.Push(0)
+    data.Push(0)
+    expect(shown(finder.Copy().Find(data)) == "255:255:257,0:257:259;")
+}
+
+test "a visitor can stop" {
+    const finder = New(split("a", ","), .First, false)
+    var seen = 0
+    finder.Each(octets.FromText("aaaa"), fn(one Match) bool capture(&seen) {
+        seen += 1
+        seen < 2
+    })
+    expect(seen == 2)
+}

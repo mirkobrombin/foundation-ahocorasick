@@ -1,0 +1,311 @@
+package ahocorasick
+
+import octets
+import vec
+
+// Prepares to find words. An empty one is never found. Letters from A to Z
+// are the same as small ones when capitals do not count.
+fn New(words vec.Vec<String>, mode Mode, isLoose bool) Finder {
+    var data = vec.New<octets.Octets>()
+    words.Each(fn(at usize, one String) void capture(&data) {
+        data.Push(octets.FromText(one))
+    })
+    NewBytes(data, mode, isLoose)
+}
+
+// Prepares to find words that need not be text.
+fn NewBytes(
+    words vec.Vec<octets.Octets>,
+    mode Mode,
+    isLoose bool
+) Finder {
+    var from = newTrie(classesOf(words, isLoose))
+    const isFirst = match mode {
+        First: true
+        _: false
+    }
+    words.Each(fn(at usize, one octets.Octets) void capture(
+            &from,
+            isFirst
+        ) {
+            from.add(at, one, isFirst)
+        })
+    const order = from.connect()
+    Finder {
+        classes = from.classes.Copy()
+        blocks = from.layOut(order)
+        depths = from.depths.Copy()
+        ends = from.ends.Copy()
+        links = from.links.Copy()
+        twins = from.twins.Copy()
+        isAll = match mode {
+            All: true
+            _: false
+        }
+    }
+}
+
+// Numbers the bytes that words have, so that rows are short.
+fn classesOf(words vec.Vec<octets.Octets>, isLoose bool) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(256, 0)
+    words.Each(fn(at usize, one octets.Octets) void capture(&out, isLoose) {
+        var place usize = 0
+        while place < one.Len() {
+            const byte = usize.From(small(one.At(place), isLoose))
+            out.Set(byte, 1)
+            place += 1
+        }
+    })
+    var count u64 = 0
+    var byte usize = 0
+    while byte < 256 {
+        if out.At(byte) != 0 {
+            count += 1
+            out.Set(byte, count)
+        }
+        byte += 1
+    }
+    if !isLoose return out
+    byte = 65
+    while byte <= 90 {
+        out.Set(byte, out.At(byte + 32))
+        byte += 1
+    }
+    out
+}
+
+@total
+fn small(byte u64, isLoose bool) u64
+ensures result == byte || result == byte + 32
+{
+    if isLoose && byte >= 65 && byte <= 90 return byte + 32
+    byte
+}
+
+// The words as a tree, in which each node has a list of those below it.
+struct trie {
+    classes vec.Words
+    count usize
+    // Holds the first node below each one, or zero.
+    firsts vec.Words
+    // Holds the next node below the same one, or zero.
+    nexts vec.Words
+    kinds vec.Words
+    falls vec.Words
+    depths vec.Words
+    ends vec.Words
+    links vec.Words
+    twins vec.Words
+
+    fn node(&self, kind u64, depth u64) usize {
+        const out = self.kinds.Len()
+        self.firsts.Push(0)
+        self.nexts.Push(0)
+        self.kinds.Push(kind)
+        self.falls.Push(0)
+        self.depths.Push(depth)
+        self.ends.Push(0)
+        self.links.Push(0)
+        out
+    }
+
+    fn below(self, node usize, kind u64) usize {
+        var at = usize.From(self.firsts.At(node))
+        while at != 0 && self.kinds.At(at) != kind {
+            at = usize.From(self.nexts.At(at))
+        }
+        at
+    }
+
+    // Adds a word. When the first one counts, a word that starts with an
+    // earlier one can never be found.
+    fn add(&self, place usize, word octets.Octets, isFirst bool) void {
+        self.twins.Push(0)
+        if word.IsEmpty() return
+        var node usize = 0
+        var at usize = 0
+        while at < word.Len() {
+            if isFirst && self.ends.At(node) != 0 return
+            const kind = self.classes.At(usize.From(word.At(at)))
+            var next = self.below(node, kind)
+            if next == 0 {
+                next = self.node(kind, self.depths.At(node) + 1)
+                self.nexts.Set(next, self.firsts.At(node))
+                self.firsts.Set(node, u64.From(next))
+            }
+            node = next
+            at += 1
+        }
+        self.end(node, u64.From(place) + 1)
+    }
+
+    // Marks where a word ends, after those that are the same.
+    fn end(&self, node usize, word u64) void {
+        var last = self.ends.At(node)
+        if last == 0 {
+            self.ends.Set(node, word)
+            return
+        }
+        while self.twins.At(usize.From(last - 1)) != 0 {
+            last = self.twins.At(usize.From(last - 1))
+        }
+        self.twins.Set(usize.From(last - 1), word)
+    }
+
+    // Finds for each node the longest other one that ends the same way, and
+    // returns the nodes from short to long.
+    fn connect(&self) vec.Words {
+        var order = vec.NewWords()
+        order.Push(0)
+        var at usize = 0
+        while at < order.Len() {
+            const node = usize.From(order.At(at))
+            at += 1
+            var next = usize.From(self.firsts.At(node))
+            while next != 0 {
+                if node != 0 {
+                    self.fall(node, next)
+                }
+                order.Push(u64.From(next))
+                next = usize.From(self.nexts.At(next))
+            }
+        }
+        order
+    }
+
+    fn fall(&self, node usize, next usize) void {
+        const kind = self.kinds.At(next)
+        var other = usize.From(self.falls.At(node))
+        var found = self.below(other, kind)
+        while found == 0 && other != 0 {
+            other = usize.From(self.falls.At(other))
+            found = self.below(other, kind)
+        }
+        self.falls.Set(next, u64.From(found))
+        if self.ends.At(found) != 0 {
+            self.links.Set(next, u64.From(found))
+            return
+        }
+        self.links.Set(next, self.links.At(found))
+    }
+
+    // Writes the blocks of all nodes. Those near the root, where a search
+    // spends most of its time, have a way for every class. The others only
+    // have their own, which are few.
+    fn layOut(self, order vec.Words) vec.Words {
+        const places = self.placesOf(order)
+        var out = vec.NewWords()
+        var at usize = 0
+        while at < order.Len() {
+            const node = usize.From(order.At(at))
+            at += 1
+            if self.depths.At(node) > 1 {
+                self.putFew(&out, places, node)
+                continue
+            }
+            self.putHead(&out, node, 1)
+            self.putAll(&out, places, node)
+        }
+        out
+    }
+
+    // Returns where the block of each node starts.
+    fn placesOf(self, order vec.Words) vec.Words {
+        var out = vec.NewWords()
+        out.Resize(order.Len(), 0)
+        var place u64 = 0
+        var at usize = 0
+        while at < order.Len() {
+            const node = usize.From(order.At(at))
+            at += 1
+            out.Set(node, place)
+            place += 3
+            if self.depths.At(node) > 1 {
+                place += self.waysOf(node)
+                continue
+            }
+            place += u64.From(self.count) + 1
+        }
+        out
+    }
+
+    fn waysOf(self, node usize) u64 {
+        var out u64 = 0
+        var next = usize.From(self.firsts.At(node))
+        while next != 0 {
+            out += 1
+            next = usize.From(self.nexts.At(next))
+        }
+        out
+    }
+
+    fn putHead(self, &into vec.Words, node usize, head u64) void {
+        into.Push(head)
+        if self.ends.At(node) != 0 {
+            into.Push(u64.From(node))
+        } else {
+            into.Push(self.links.At(node))
+        }
+        into.Push(self.depths.At(node))
+    }
+
+    fn putFew(self, &into vec.Words, places vec.Words, node usize) void {
+        const fall = places.At(usize.From(self.falls.At(node)))
+        self.putHead(&into, node, fall * 1024 + self.waysOf(node) * 2)
+        var next = usize.From(self.firsts.At(node))
+        while next != 0 {
+            into.Push(places.At(next) * 512 + self.kinds.At(next))
+            next = usize.From(self.nexts.At(next))
+        }
+    }
+
+    // Where a node near the root has no way, that of the root is taken, for
+    // nothing else is shorter.
+    fn putAll(self, &into vec.Words, places vec.Words, node usize) void {
+        const start = into.Len()
+        into.Resize(start + self.count + 1, 0)
+        self.putOver(&into, places, start, 0)
+        self.putOver(&into, places, start, node)
+    }
+
+    fn putOver(
+        self,
+        &into vec.Words,
+        places vec.Words,
+        start usize,
+        node usize
+    ) void {
+        var next = usize.From(self.firsts.At(node))
+        while next != 0 {
+            const kind = usize.From(self.kinds.At(next))
+            into.Set(start + kind, places.At(next))
+            next = usize.From(self.nexts.At(next))
+        }
+    }
+}
+
+fn newTrie(classes vec.Words) trie {
+    var count u64 = 0
+    var at usize = 0
+    while at < classes.Len() {
+        if classes.At(at) > count {
+            count = classes.At(at)
+        }
+        at += 1
+    }
+    var out = trie {
+        classes = classes.Copy()
+        count = usize.From(count)
+        firsts = vec.NewWords()
+        nexts = vec.NewWords()
+        kinds = vec.NewWords()
+        falls = vec.NewWords()
+        depths = vec.NewWords()
+        ends = vec.NewWords()
+        links = vec.NewWords()
+        twins = vec.NewWords()
+    }
+    discard out.node(0, 0)
+    out
+}
